@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+/* Soft Neumorphic Light Surface Tokens (matches reference kit) */
+.neu-canvas {
+  background: #e8eef5;
+}
+
+.neu-card {
+  background: #f8fafd;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    10px 10px 24px rgba(163, 177, 198, 0.42),
+    -8px -8px 20px rgba(255, 255, 255, 0.92);
+}
+
+.neu-card-sm {
+  background: #f6f9fc;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow:
+    6px 6px 14px rgba(163, 177, 198, 0.35),
+    -5px -5px 12px rgba(255, 255, 255, 0.9);
+}
+
+.neu-inset {
+  background: #eef3f9;
+  box-shadow:
+    inset 3px 3px 7px rgba(163, 177, 198, 0.38),
+    inset -3px -3px 7px rgba(255, 255, 255, 0.9);
+}
+
+.neu-pill {
+  background: #f6f9fc;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    4px 4px 10px rgba(163, 177, 198, 0.32),
+    -4px -4px 10px rgba(255, 255, 255, 0.88);
+}
+
+.neu-pill:hover {
+  background: #ffffff;
+}
+
+.neu-btn-blue {
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 55%, #3b82f6 100%);
+  box-shadow:
+    0 10px 22px -6px rgba(37, 99, 235, 0.52),
+    0 4px 10px -4px rgba(29, 78, 216, 0.35);
+}
+
+.neu-btn-blue:hover {
+  background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 55%, #2563eb 100%);
+}

@@ -2284,6 +2284,14 @@ export default function DashboardClient() {
                             <PhoneCall className="h-3.5 w-3.5" />
                             Call
                           </a>
+                          <a
+                            href={`https://wa.me/${selectedLead.phone}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="rounded-full bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-600 hover:bg-emerald-500/25"
+                          >
+                            WhatsApp
+                          </a>
                           {selectedLead.paymentStatus !== "paid" && (
                             <button
                               onClick={() =>
@@ -2293,9 +2301,9 @@ export default function DashboardClient() {
                                   "Marked ₹100 registration as PAID."
                                 )
                               }
-                              className="rounded-full bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-600"
+                              className="rounded-full bg-blue-500/15 px-3 py-1.5 text-xs font-semibold text-blue-600"
                             >
-                              Mark ₹100 Paid
+                              Mark Paid
                             </button>
                           )}
                           {isAdminOrManager && (
@@ -2309,6 +2317,71 @@ export default function DashboardClient() {
                             </button>
                           )}
                         </div>
+                      </div>
+
+                      {/* Structured "What Student Opted For" Card */}
+                      <div className={`space-y-2.5 rounded-2xl p-4 ${subtleCls}`}>
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-blue-600">
+                            What {selectedLead.name} Opted For
+                          </span>
+                          <span className="rounded-full bg-blue-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-blue-600">
+                            {selectedLead.subInterest || selectedLead.interest}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {selectedLead.scheduledFollowUpAt && (
+                            <div className={`rounded-xl px-3 py-2 text-[11px] ${cardCls}`}>
+                              <div className="text-[10px] uppercase tracking-wide opacity-55">
+                                Preferred Call Time
+                              </div>
+                              <div className="mt-0.5 font-semibold text-emerald-600">
+                                {selectedLead.scheduledFollowUpAt}
+                              </div>
+                            </div>
+                          )}
+
+                          {(selectedLead.details || "")
+                            .split("|")
+                            .map((segment) => segment.trim())
+                            .filter(Boolean)
+                            .map((segment, i) => {
+                              const colonIdx = segment.indexOf(":");
+                              const label =
+                                colonIdx > -1
+                                  ? segment.slice(0, colonIdx).trim()
+                                  : "Detail";
+                              const val =
+                                colonIdx > -1
+                                  ? segment.slice(colonIdx + 1).trim()
+                                  : segment;
+                              const isCibil = label.toLowerCase().includes("cibil");
+                              return (
+                                <div
+                                  key={`${label}-${i}`}
+                                  className={`rounded-xl px-3 py-2 text-[11px] ${cardCls}`}
+                                >
+                                  <div className="text-[10px] uppercase tracking-wide opacity-55">
+                                    {label}
+                                  </div>
+                                  <div
+                                    className={`mt-0.5 font-semibold ${
+                                      isCibil ? "text-amber-600" : ""
+                                    }`}
+                                  >
+                                    {val}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                        </div>
+
+                        {!selectedLead.details && !selectedLead.scheduledFollowUpAt && (
+                          <p className="text-[11px] opacity-55">
+                            No menu selections captured yet. Once the student finishes a WhatsApp flow or form, all their chosen options (exam, language, loan amount, CIBIL score, country, time slot) will appear here.
+                          </p>
+                        )}
                       </div>
 
                       <form

@@ -57,35 +57,39 @@ export function isGreetingMessage(text: string): boolean {
   return greetingRegex.test(clean);
 }
 
-// Reusable 10-row Study Abroad Country List (max allowed by WhatsApp List Messages)
+// Reusable non-Job Country List (exact 11 options: 9 + "More Countries" on Page 1, Slovakia/Czech + Others on Page 2)
+// Meta WhatsApp List Messages allow max 10 rows per list and max 24 chars per row title.
 const COUNTRY_LIST_MAP: Record<string, string> = {
   USA_CAN: "USA / Canada",
-  AUS_NZ: "Australia / NZ",
+  AUS_NZ: "Australia / New Zealand",
   GER: "Germany",
   UK_IRE: "UK / Ireland",
   ITALY: "Italy",
   SPAIN: "Spain",
   FRANCE: "France",
   BALTIC: "Latvia / Lithuania",
-  CENTRAL: "Poland / Slovakia / CZ",
-  OTHER: "Other Country",
+  POLAND: "Poland",
+  SLOV_CZ: "Slovakia / Czech Republic",
+  OTHER: "Others",
 };
 
-function buildCountrySections(prefix: "CG_LOAN_CTY_" | "CG_CC_CTY_"): ListSection[] {
+type CountryPrefix = "CG_LOAN_CTY_" | "CG_CC_CTY_" | "CG_ABROAD_CTY_";
+
+function buildCountrySections(prefix: CountryPrefix): ListSection[] {
   return [
     {
       title: "Popular Destinations",
       rows: [
         { id: `${prefix}USA_CAN`, title: "USA / Canada" },
-        { id: `${prefix}AUS_NZ`, title: "Australia / NZ" },
+        { id: `${prefix}AUS_NZ`, title: "Australia / New Zealand" },
         { id: `${prefix}GER`, title: "Germany" },
         { id: `${prefix}UK_IRE`, title: "UK / Ireland" },
         { id: `${prefix}ITALY`, title: "Italy" },
         { id: `${prefix}SPAIN`, title: "Spain" },
         { id: `${prefix}FRANCE`, title: "France" },
         { id: `${prefix}BALTIC`, title: "Latvia / Lithuania" },
-        { id: `${prefix}CENTRAL`, title: "Poland / Slovakia / CZ" },
-        { id: `${prefix}OTHER`, title: "Other (Type Country)" },
+        { id: `${prefix}POLAND`, title: "Poland" },
+        { id: `${prefix}MORE`, title: "Slovakia / Czech / Other" },
       ],
     },
   ];
@@ -799,6 +803,27 @@ export async function processCareerGyanMessage(input: {
 
   if (query.startsWith("CG_LOAN_CTY_")) {
     const key = query.replace("CG_LOAN_CTY_", "");
+    if (key === "MORE") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "buttons",
+            header: "More Countries",
+            body: "Choose *Slovakia / Czech Republic*, select *Others* to enter your country, or go back:",
+            buttons: [
+              { id: "CG_LOAN_CTY_SLOV_CZ", title: "Slovakia / Czech" },
+              { id: "CG_LOAN_CTY_OTHER", title: "Others" },
+              { id: "CG_LOAN_LOC_ABROAD", title: "Back to List" },
+            ],
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Education loan more countries page sent", phone, replies };
+    }
     if (key === "OTHER") {
       const [reply] = await Promise.all([
         dispatchReply(
@@ -950,11 +975,14 @@ export async function processCareerGyanMessage(input: {
       dispatchReply(
         phone,
         {
-          kind: "list",
+          kind: "buttons",
           header: "Choose Country",
           body: "Which country are you interested in working in?",
-          listButtonText: "Select Country",
-          sections: buildCountrySections("CG_CC_CTY_"),
+          buttons: [
+            { id: "CG_JOB_CTY_GERMANY", title: "Germany" },
+            { id: "CG_JOB_CTY_AUSTRIA", title: "Austria" },
+            { id: "CG_JOB_CTY_SPAIN", title: "Spain" },
+          ],
         },
         shouldSimulate
       ),
@@ -962,7 +990,56 @@ export async function processCareerGyanMessage(input: {
       saveLeadDetails({ detailPart: "Location: Abroad" }),
     ]);
     replies.push(reply);
-    return { handled: true, reason: "Career Counselling Job Abroad country list sent", phone, replies };
+    return { handled: true, reason: "Job Abroad countries (Germany/Austria/Spain) sent", phone, replies };
+  }
+
+  if (query.startsWith("CG_JOB_CTY_")) {
+    const jobCountryMap: Record<string, string> = {
+      CG_JOB_CTY_GERMANY: "Germany",
+      CG_JOB_CTY_AUSTRIA: "Austria",
+      CG_JOB_CTY_SPAIN: "Spain",
+    };
+    const chosenCountry = jobCountryMap[query] || incomingText;
+    const jobPaymentUrl =
+      process.env.CAREERGYAN_JOB_PAYMENT_URL || db.settings.flow2PaymentLink;
+
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "₹499 Job Guidance Fee",
+          body: `Great choice — *${chosenCountry}*!\n\nTo proceed with CareerGyan Job Guidance for *${chosenCountry}*, please complete the *₹499* registration payment:\n${jobPaymentUrl}\n\n• Helpline: ${urls.counsellorPhone}\n\nOnce paid, share your screenshot or reply here and our team will connect with you shortly.`,
+          footer: "CareerGyan Job Guidance",
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      mutateDb((draft) => {
+        const target = draft.leads.find((l) => l.phone === phone);
+        if (target) {
+          target.subInterest = `Job Abroad - ${chosenCountry}`;
+          target.details = appendDetail(
+            target.details,
+            `Country: ${chosenCountry} | Payment Fee: ₹499`
+          );
+          target.paymentAmountInr = 499;
+          target.paymentStatus = "link_sent";
+          target.paymentLink = jobPaymentUrl;
+          target.stage = "payment_pending";
+          target.lastInboundAt = nowIso;
+          target.updatedAt = nowIso;
+        }
+      }).catch(() => {}),
+    ]);
+    replies.push(reply);
+    return {
+      handled: true,
+      reason: `Job Abroad ${chosenCountry} ₹499 payment link sent`,
+      phone,
+      replies,
+    };
   }
 
   if (query === "CG_CC_HIGHER") {
@@ -1047,6 +1124,25 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: `Higher Ed field menu sent (${loc})`, phone, replies };
   }
 
+  if (query === "CG_CC_FLD_BACK") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Choose Country",
+          body: "Which country would you prefer?",
+          listButtonText: "Select Country",
+          sections: buildCountrySections("CG_CC_CTY_"),
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Returned to country list", phone, replies };
+  }
+
   if (query.startsWith("CG_CC_FLD_")) {
     const fldMap: Record<string, string> = {
       CG_CC_FLD_MED: "Medical",
@@ -1100,6 +1196,27 @@ export async function processCareerGyanMessage(input: {
 
   if (query.startsWith("CG_CC_CTY_")) {
     const key = query.replace("CG_CC_CTY_", "");
+    if (key === "MORE") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "buttons",
+            header: "More Countries",
+            body: "Choose *Slovakia / Czech Republic*, select *Others* to enter your country, or go back:",
+            buttons: [
+              { id: "CG_CC_CTY_SLOV_CZ", title: "Slovakia / Czech" },
+              { id: "CG_CC_CTY_OTHER", title: "Others" },
+              { id: "CG_CC_FLD_BACK", title: "Back to List" },
+            ],
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Career Counselling more countries page sent", phone, replies };
+    }
     if (key === "OTHER") {
       const [reply] = await Promise.all([
         dispatchReply(
@@ -1164,9 +1281,7 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: `Custom country saved (${incomingText})`, phone, replies };
   }
 
-  // ════════════════════════════════════════
-  // OPTION 2: STUDY ABROAD
-  // ════════════════════════════════════════
+  // Handle Study Abroad country menu (uses the exact same 11-country list)
   if (
     query === "CG_ABROAD" ||
     (!buttonPayload &&
@@ -1180,21 +1295,10 @@ export async function processCareerGyanMessage(input: {
         {
           kind: "list",
           header: "Study Abroad with CareerGyan",
-          body: `Plan your global degree across USA, UK, Canada, Australia, Germany, Ireland & Europe.\nWebsite: ${urls.studyAbroad}`,
-          footer: "Pick your preferred destination",
+          body: `Plan your global degree with CareerGyan!\nWebsite: ${urls.studyAbroad}\n\nPick your preferred country:`,
+          footer: "11 destinations including Others",
           listButtonText: "Select Country",
-          sections: [
-            {
-              title: "Top Study Destinations",
-              rows: [
-                { id: "CG_ABROAD_USA_UK", title: "USA / UK / Ireland" },
-                { id: "CG_ABROAD_CAN_AUS", title: "Canada / Australia" },
-                { id: "CG_ABROAD_EU", title: "Germany / Europe" },
-                { id: "CG_BOOK_CALL", title: "Book Study Abroad Call" },
-                { id: "CG_MAIN_MENU", title: "Back to Main Menu" },
-              ],
-            },
-          ],
+          sections: buildCountrySections("CG_ABROAD_CTY_"),
         },
         shouldSimulate
       ),
@@ -1202,7 +1306,59 @@ export async function processCareerGyanMessage(input: {
       saveLeadDetails({ interest: "study_abroad", subInterest: "Overseas Education" }),
     ]);
     replies.push(reply);
-    return { handled: true, reason: "Study abroad flow", phone, replies };
+    return { handled: true, reason: "Study abroad country list sent", phone, replies };
+  }
+
+  if (query.startsWith("CG_ABROAD_CTY_")) {
+    const key = query.replace("CG_ABROAD_CTY_", "");
+    if (key === "MORE") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "buttons",
+            header: "More Countries",
+            body: "Choose *Slovakia / Czech Republic*, select *Others* to enter your country, or go back:",
+            buttons: [
+              { id: "CG_ABROAD_CTY_SLOV_CZ", title: "Slovakia / Czech" },
+              { id: "CG_ABROAD_CTY_OTHER", title: "Others" },
+              { id: "CG_ABROAD", title: "Back to List" },
+            ],
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Study abroad more countries page sent", phone, replies };
+    }
+    if (key === "OTHER") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "text",
+            body: "Please type your *preferred country name*:",
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+        saveLeadDetails({
+          interest: "study_abroad",
+          subInterest: "Study Abroad - Others",
+          stage: "awaiting_country",
+        }),
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Study abroad awaiting custom country", phone, replies };
+    }
+    const country = COUNTRY_LIST_MAP[key] || incomingText;
+    return sendUnifiedBookingForm({
+      interest: "study_abroad",
+      subInterest: country,
+      introText: `Great choice — *${country}* offers strong admissions & scholarship options! Tap *Fill Call Form* below to share what you need and pick a callback time.`,
+      reason: `Study abroad destination (${country})`,
+    });
   }
 
   if (

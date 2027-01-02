@@ -261,6 +261,58 @@ export async function sendWhatsAppMedia(
 }
 
 /**
+ * Send a native inside-WhatsApp Flow form (radio buttons, inputs, date picker).
+ */
+export async function sendWhatsAppFlow(
+  to: string,
+  options: {
+    flowId: string;
+    bodyText: string;
+    flowCta?: string;
+    headerText?: string;
+    footerText?: string;
+    screenId?: string;
+    flowToken?: string;
+    mode?: "draft" | "published";
+  }
+): Promise<SendMessageResponse> {
+  const cleanTo = formatPhoneNumber(to);
+  return postWhatsAppPayload(
+    {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: cleanTo,
+      type: "interactive",
+      interactive: {
+        type: "flow",
+        ...(options.headerText
+          ? { header: { type: "text", text: options.headerText } }
+          : {}),
+        body: { text: options.bodyText },
+        ...(options.footerText
+          ? { footer: { text: options.footerText } }
+          : {}),
+        action: {
+          name: "flow",
+          parameters: {
+            flow_message_version: "3",
+            flow_token: options.flowToken || `cg_${Date.now()}`,
+            flow_id: options.flowId,
+            flow_cta: (options.flowCta || "Open Form").slice(0, 20),
+            flow_action: "navigate",
+            mode: options.mode || "published",
+            flow_action_payload: {
+              screen: options.screenId || "BOOK_CALL",
+            },
+          },
+        },
+      },
+    },
+    "sendWhatsAppFlow"
+  );
+}
+
+/**
  * Mark an incoming message as read.
  */
 export async function markWhatsAppAsRead(messageId: string): Promise<boolean> {

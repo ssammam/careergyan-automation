@@ -4,12 +4,14 @@ import {
   ListSection,
   markWhatsAppAsRead,
   sendWhatsAppButtons,
+  sendWhatsAppFlow,
   sendWhatsAppList,
   sendWhatsAppText,
 } from "@/lib/whatsapp";
 import {
   appendMessageLog,
   LeadInterest,
+  mutateDb,
   readDb,
   upsertLead,
 } from "@/lib/storage";
@@ -135,6 +137,7 @@ export async function processCareerGyanMessage(input: {
   from: string;
   incomingText: string;
   buttonPayload?: string;
+  flowData?: Record<string, unknown>;
   profileName?: string;
   messageId?: string;
   simulateOnly?: boolean;
@@ -203,20 +206,21 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: "Opt-out processed", phone, replies };
   }
 
-  // Payment link quick trigger
+  // Workshop / registration link quick trigger
   if (
     query === "CG_PAY_100" ||
-    lowerText.includes("payment") ||
-    lowerText.includes("register") ||
-    lowerText.includes("100")
+    lowerText.includes("workshop") ||
+    lowerText.includes("europe") ||
+    lowerText.includes("event") ||
+    lowerText.includes("register")
   ) {
     await executeImmediateTwoFlows(currentLead.id, { skipFlow1: true });
     replies.push({
       kind: "text",
-      body: `Registration payment link (₹${db.settings.flow2AmountInr}) dispatched: ${db.settings.flow2PaymentLink}`,
+      body: `Study in Europe Workshop Link: ${db.settings.flow2PaymentLink}`,
       status: simulateOnly || db.settings.simulationMode || !hasWhatsAppCredentials() ? "simulated" : "sent",
     });
-    return { handled: true, reason: "₹100 registration link sent", phone, replies };
+    return { handled: true, reason: "Study in Europe workshop link sent", phone, replies };
   }
 
   // Greeting / Main Menu
@@ -252,12 +256,12 @@ export async function processCareerGyanMessage(input: {
       )
     );
 
-    // For brand-new WhatsApp leads, also trigger Flow 2 (₹100 registration link) if enabled
+    // For brand-new WhatsApp leads, also send Flow 2 (Study in Europe workshop link) if enabled
     if (isNew && db.settings.flow2Enabled) {
       await executeImmediateTwoFlows(currentLead.id, { skipFlow1: true });
       replies.push({
         kind: "text",
-        body: `Priority Registration (₹${db.settings.flow2AmountInr}): ${db.settings.flow2PaymentLink}`,
+        body: `Register for the Study in Europe Workshop: ${db.settings.flow2PaymentLink}`,
         status: simulateOnly || db.settings.simulationMode || !hasWhatsAppCredentials() ? "simulated" : "sent",
       });
     }
@@ -528,7 +532,67 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: `Sub-flow: ${chosen.label}`, phone, replies };
   }
 
-  // Flow 4: Book a Counsellor Call (starts 2-step lead capture)
+  // Native WhatsApp Flow Form Submission (nfm_reply)
+  if (query === "CG_FLOW_SUBMIT" && input.flowData) {
+    const f = input.flowData;
+    const fullName = String(f.full_name || profileName || "Student").trim();
+    const cityEdu = String(f.city_education || "").trim();
+    const rawInterest = String(f.interest || "general");
+    const preferredDate = String(f.preferred_date || "").trim();
+    const preferredTime = String(f.preferred_time || "Anytime (Flexible)").trim();
+
+    const interestLabelMap: Record<string, { interest: LeadInterest; label: string }> = {
+      career_counselling: { interest: "career_counselling", label: "Career Counselling" },
+      study_abroad: { interest: "study_abroad", label: "Study Abroad" },
+      europe_workshop: { interest: "study_abroad", label: "Study in Europe Workshop" },
+      courses_exams: { interest: "courses_exams", label: "JEE / NEET / Exams" },
+    };
+    const mapped = interestLabelMap[rawInterest] || {
+      interest: "book_call" as LeadInterest,
+      label: rawInterest,
+    };
+
+    const scheduledStr = preferredDate
+      ? `${preferredDate} · ${preferredTime}`
+      : preferredTime;
+
+    await mutateDb((draft) => {
+      const target = draft.leads.find((l) => l.phone === phone);
+      if (target) {
+        target.name = fullName;
+        target.interest = mapped.interest;
+        target.subInterest = mapped.label;
+        target.stage = "booked";
+        target.scheduledFollowUpAt = scheduledStr;
+        target.details = [
+          cityEdu ? `Profile: ${cityEdu}` : "",
+          `Preferred Call Time: ${scheduledStr}`,
+        ]
+          .filter(Boolean)
+          .join(" | ");
+        target.lastInboundAt = nowIso;
+        target.updatedAt = nowIso;
+      }
+    });
+
+    replies.push(
+      await dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Call Scheduled ✓",
+          body: `Thank you, ${fullName}! Your CareerGyan call is scheduled.\n\n• Topic: ${mapped.label}${cityEdu ? `\n• Details: ${cityEdu}` : ""}\n• Preferred Time: 🕒 ${scheduledStr}\n• Helpline: ${urls.counsellorPhone}\n• Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out to you shortly.`,
+          footer: "Need anything else?",
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        simulateOnly
+      )
+    );
+
+    return { handled: true, reason: "WhatsApp Flow booking saved", phone, replies };
+  }
+
+  // Flow 4: Book a Counsellor Call (Native WhatsApp Flow if configured, else fallback text -> clock list)
   if (
     query === "CG_BOOK_CALL" ||
     lowerText.includes("book") ||
@@ -537,6 +601,53 @@ export async function processCareerGyanMessage(input: {
     lowerText.includes("counsellor") ||
     lowerText.includes("counselor")
   ) {
+    const flowId = process.env.WHATSAPP_BOOK_CALL_FLOW_ID?.trim();
+    const canSendLiveFlow =
+      Boolean(flowId) &&
+      !simulateOnly &&
+      !db.settings.simulationMode &&
+      hasWhatsAppCredentials();
+
+    if (canSendLiveFlow && flowId) {
+      await upsertLead({
+        phone,
+        name: profileName,
+        interest: currentLead.interest || "book_call",
+        subInterest: currentLead.subInterest || "1-on-1 Counselling Call",
+        stage: "contacted",
+        lastInboundAt: nowIso,
+      });
+
+      const flowBody =
+        "Tap *Fill Call Form* below to enter your name, select your interest, and pick a preferred callback time right inside WhatsApp.";
+      try {
+        const res = await sendWhatsAppFlow(phone, {
+          flowId,
+          headerText: "Book CareerGyan Call",
+          bodyText: flowBody,
+          footerText: "Takes less than 30 seconds",
+          flowCta: "Fill Call Form",
+          screenId: "BOOK_CALL",
+          flowToken: `cg_${phone}_${Date.now()}`,
+        });
+        const waId = res.messages?.[0]?.id;
+        await appendMessageLog({
+          waMessageId: waId,
+          phone,
+          direction: "outbound",
+          type: "interactive",
+          content: `[WhatsApp Flow: ${flowId}] ${flowBody}`,
+          status: "sent",
+          sentByUserName: "WhatsApp Bot",
+          sentByRole: "automation",
+        });
+        replies.push({ kind: "text", body: flowBody, status: "sent", waMessageId: waId });
+        return { handled: true, reason: "Sent native WhatsApp Flow form", phone, replies };
+      } catch (err) {
+        console.error("Failed to send WhatsApp Flow, falling back to text flow:", err);
+      }
+    }
+
     await upsertLead({
       phone,
       name: profileName,
@@ -551,7 +662,7 @@ export async function processCareerGyanMessage(input: {
         phone,
         {
           kind: "text",
-          body: `Let's schedule your CareerGyan Counselling Call.\n\nStep 1 of 2: Please reply with your *Full Name*.\n\n(You can also book directly online anytime: ${urls.booking})`,
+          body: `Let's schedule your CareerGyan Counselling Call.\n\nPlease reply with your *Full Name*.`,
         },
         simulateOnly
       )
@@ -560,12 +671,12 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: "Started lead capture (awaiting name)", phone, replies };
   }
 
-  // Lead Capture Step 1 -> Step 2
+  // Lead Capture Step 1 -> Schedule call immediately + send clock time-slot picker
   if (currentLead.stage === "awaiting_name" && incomingText.length >= 2) {
     await upsertLead({
       phone,
       name: incomingText,
-      stage: "awaiting_details",
+      stage: "booked",
       lastInboundAt: nowIso,
     });
 
@@ -573,17 +684,91 @@ export async function processCareerGyanMessage(input: {
       await dispatchReply(
         phone,
         {
-          kind: "text",
-          body: `Thanks, ${incomingText}!\n\nStep 2 of 2: Please share your *current class / degree, city, and goal* (for example: "Class 12 PCM, Pune - Engineering" or "B.Com graduate, Mumbai - Study Abroad MBA").`,
+          kind: "list",
+          header: "Call Scheduled ✓",
+          body: `Thank you, ${incomingText}! Your call is scheduled. Our CareerGyan counsellor will reach out to you shortly.\n\nIf you'd like to suggest a preferred time, tap *Choose Time* below:`,
+          footer: "Optional · Pick a time slot",
+          listButtonText: "🕒 Choose Time",
+          sections: [
+            {
+              title: "Morning Slots",
+              rows: [
+                { id: "CG_TIME_10_11", title: "🕙 10:00 AM - 11:00 AM", description: "Morning callback window" },
+                { id: "CG_TIME_11_12", title: "🕚 11:00 AM - 12:00 PM", description: "Late morning callback" },
+                { id: "CG_TIME_12_01", title: "🕛 12:00 PM - 01:00 PM", description: "Midday callback window" },
+              ],
+            },
+            {
+              title: "Afternoon Slots",
+              rows: [
+                { id: "CG_TIME_02_03", title: "🕑 02:00 PM - 03:00 PM", description: "Early afternoon callback" },
+                { id: "CG_TIME_03_04", title: "🕒 03:00 PM - 04:00 PM", description: "Mid-afternoon callback" },
+                { id: "CG_TIME_04_05", title: "🕓 04:00 PM - 05:00 PM", description: "Late afternoon callback" },
+              ],
+            },
+            {
+              title: "Evening / Flexible",
+              rows: [
+                { id: "CG_TIME_05_06", title: "🕔 05:00 PM - 06:00 PM", description: "Evening callback window" },
+                { id: "CG_TIME_06_07", title: "🕕 06:00 PM - 07:00 PM", description: "Late evening callback" },
+                { id: "CG_TIME_ANY", title: "⏰ Anytime Works", description: "Call me whenever available" },
+              ],
+            },
+          ],
         },
         simulateOnly
       )
     );
 
-    return { handled: true, reason: "Lead capture name saved, awaiting details", phone, replies };
+    return { handled: true, reason: "Call scheduled and time-slot picker sent", phone, replies };
   }
 
-  // Lead Capture Step 2 -> Complete
+  // Preferred Time Slot Selection (from the clock list picker)
+  if (query.startsWith("CG_TIME_")) {
+    const timeSlotMap: Record<string, string> = {
+      CG_TIME_10_11: "10:00 AM - 11:00 AM",
+      CG_TIME_11_12: "11:00 AM - 12:00 PM",
+      CG_TIME_12_01: "12:00 PM - 01:00 PM",
+      CG_TIME_02_03: "02:00 PM - 03:00 PM",
+      CG_TIME_03_04: "03:00 PM - 04:00 PM",
+      CG_TIME_04_05: "04:00 PM - 05:00 PM",
+      CG_TIME_05_06: "05:00 PM - 06:00 PM",
+      CG_TIME_06_07: "06:00 PM - 07:00 PM",
+      CG_TIME_ANY: "Anytime (Flexible)",
+    };
+    const chosenTime = timeSlotMap[query] || incomingText || "Anytime (Flexible)";
+
+    await mutateDb((draft) => {
+      const target = draft.leads.find((l) => l.phone === phone);
+      if (target) {
+        target.stage = "booked";
+        target.scheduledFollowUpAt = chosenTime;
+        target.details = target.details
+          ? `${target.details} | Preferred Call Time: ${chosenTime}`
+          : `Preferred Call Time: ${chosenTime}`;
+        target.lastInboundAt = nowIso;
+        target.updatedAt = nowIso;
+      }
+    });
+
+    replies.push(
+      await dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Time Confirmed ✓",
+          body: `Thank you, ${currentLead.name}! We have noted your preferred call time:\n\n• Preferred Time: 🕒 ${chosenTime}\n• Track: ${currentLead.subInterest || currentLead.interest}\n• Helpline: ${urls.counsellorPhone}\n• Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will connect with you then.`,
+          footer: "Need anything else?",
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        simulateOnly
+      )
+    );
+
+    return { handled: true, reason: `Preferred call time saved (${chosenTime})`, phone, replies };
+  }
+
+  // Lead Capture Step 2 -> Complete (backwards-compatible for existing awaiting_details leads)
   if (currentLead.stage === "awaiting_details" && incomingText.length >= 2) {
     const { lead: updatedLead } = await upsertLead({
       phone,
@@ -598,7 +783,7 @@ export async function processCareerGyanMessage(input: {
         {
           kind: "buttons",
           header: "Booking Confirmed",
-          body: `Thank you, ${updatedLead.name}! Your CareerGyan enquiry is registered.\n\n• Track: ${updatedLead.subInterest || updatedLead.interest}\n• Profile: ${incomingText}\n• Counsellor Helpline: ${urls.counsellorPhone}\n• Registration Link (₹${db.settings.flow2AmountInr}): ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out shortly on WhatsApp or call.`,
+          body: `Thank you, ${updatedLead.name}! Your CareerGyan enquiry is registered.\n\n• Track: ${updatedLead.subInterest || updatedLead.interest}\n• Profile: ${incomingText}\n• Counsellor Helpline: ${urls.counsellorPhone}\n• Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out shortly on WhatsApp or call.`,
           footer: "Need anything else?",
           buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
         },

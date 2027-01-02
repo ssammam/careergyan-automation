@@ -43,6 +43,7 @@ interface WebhookMessage {
     type?: string;
     button_reply?: { id?: string; title?: string };
     list_reply?: { id?: string; title?: string };
+    nfm_reply?: { response_json?: string; body?: string; name?: string };
   };
   button?: { payload?: string; text?: string };
 }
@@ -143,6 +144,7 @@ export async function POST(req: NextRequest) {
 
           let incomingText = "";
           let buttonPayload = "";
+          let flowData: Record<string, unknown> | undefined;
 
           if (message.type === "text") {
             incomingText = (message.text?.body || "").trim();
@@ -153,6 +155,17 @@ export async function POST(req: NextRequest) {
             } else if (message.interactive?.type === "list_reply") {
               buttonPayload = message.interactive.list_reply?.id || "";
               incomingText = message.interactive.list_reply?.title || "";
+            } else if (message.interactive?.type === "nfm_reply") {
+              const rawJson = message.interactive.nfm_reply?.response_json;
+              if (rawJson) {
+                try {
+                  flowData = JSON.parse(rawJson) as Record<string, unknown>;
+                } catch {
+                  // leave undefined if malformed
+                }
+              }
+              buttonPayload = "CG_FLOW_SUBMIT";
+              incomingText = "Flow Form Submitted";
             }
           } else if (message.type === "button") {
             buttonPayload = message.button?.payload || message.button?.text || "";
@@ -165,6 +178,7 @@ export async function POST(req: NextRequest) {
             from: message.from,
             incomingText,
             buttonPayload,
+            flowData,
             profileName: contactInfo?.profile?.name,
             messageId: message.id,
           }).catch((err) =>

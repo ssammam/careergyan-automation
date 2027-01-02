@@ -1,0 +1,92 @@
+{
+  "version": "6.0",
+  "screens": [
+    {
+      "id": "BOOK_CALL",
+      "title": "Book Your Call",
+      "terminal": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "book_call_form",
+            "children": [
+              {
+                "type": "TextHeading",
+                "text": "CareerGyan Counselling Call"
+              },
+              {
+                "type": "TextBody",
+                "text": "Fill in your details below and pick a convenient time for your callback."
+              },
+              {
+                "type": "TextInput",
+                "name": "full_name",
+                "label": "Full Name",
+                "required": true,
+                "input-type": "text"
+              },
+              {
+                "type": "TextInput",
+                "name": "city_education",
+                "label": "City & Class / Degree",
+                "helper-text": "Example: Bengaluru - B.Tech Final Year",
+                "required": true,
+                "input-type": "text"
+              },
+              {
+                "type": "RadioButtonsGroup",
+                "name": "interest",
+                "label": "What are you looking for?",
+                "required": true,
+                "data-source": [
+                  { "id": "career_counselling", "title": "Career Counselling" },
+                  { "id": "study_abroad", "title": "Study Abroad" },
+                  { "id": "europe_workshop", "title": "Study in Europe Workshop" },
+                  { "id": "courses_exams", "title": "JEE / NEET / Exams" }
+                ]
+              },
+              {
+                "type": "DatePicker",
+                "name": "preferred_date",
+                "label": "Preferred Date (Optional)"
+              },
+              {
+                "type": "RadioButtonsGroup",
+                "name": "preferred_time",
+                "label": "Preferred Call Time",
+                "required": true,
+                "data-source": [
+                  { "id": "10:00 AM - 11:00 AM", "title": "10:00 AM - 11:00 AM" },
+                  { "id": "11:00 AM - 12:00 PM", "title": "11:00 AM - 12:00 PM" },
+                  { "id": "12:00 PM - 01:00 PM", "title": "12:00 PM - 01:00 PM" },
+                  { "id": "02:00 PM - 03:00 PM", "title": "02:00 PM - 03:00 PM" },
+                  { "id": "03:00 PM - 04:00 PM", "title": "03:00 PM - 04:00 PM" },
+                  { "id": "04:00 PM - 05:00 PM", "title": "04:00 PM - 05:00 PM" },
+                  { "id": "05:00 PM - 06:00 PM", "title": "05:00 PM - 06:00 PM" },
+                  { "id": "06:00 PM - 07:00 PM", "title": "06:00 PM - 07:00 PM" },
+                  { "id": "Anytime (Flexible)", "title": "Anytime (Flexible)" }
+                ]
+              },
+              {
+                "type": "Footer",
+                "label": "Schedule Call",
+                "on-click-action": {
+                  "name": "complete",
+                  "payload": {
+                    "full_name": "${form.full_name}",
+                    "city_education": "${form.city_education}",
+                    "interest": "${form.interest}",
+                    "preferred_date": "${form.preferred_date}",
+                    "preferred_time": "${form.preferred_time}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

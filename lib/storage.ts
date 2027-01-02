@@ -259,7 +259,7 @@ function createDefaultUsers(): UserRecord[] {
 function createDefaultSettings(): AutomationSettings {
   const paymentUrl =
     process.env.CAREERGYAN_REGISTRATION_PAYMENT_URL ||
-    "https://rzp.io/l/careergyan-100";
+    "https://www.careergyan.co/workshops/study-in-europe-event";
   const amount = Number(process.env.CAREERGYAN_REGISTRATION_AMOUNT_INR || 100);
 
   return {
@@ -276,7 +276,7 @@ function createDefaultSettings(): AutomationSettings {
     flow2PaymentLink: paymentUrl,
     flow2AmountInr: Number.isFinite(amount) ? amount : 100,
     flow2MessageText:
-      "Complete your CareerGyan Priority Counselling Registration (₹{{amount}} only) using this secure payment link: {{link}}\n\nOnce paid, share your screenshot or reply here for priority slot confirmation.",
+      "Register for the CareerGyan Study in Europe Workshop here: {{link}}\n\nReply here anytime if you have questions!",
   };
 }
 

@@ -206,20 +206,24 @@ export async function processCareerGyanMessage(input: {
     return { handled: true, reason: "Opt-out processed", phone, replies };
   }
 
-  // Workshop / registration link quick trigger
+  // Workshop / registration link quick trigger (never hijack interactive menu selections like CG_ABROAD_EU)
   if (
     query === "CG_PAY_100" ||
-    lowerText.includes("workshop") ||
-    lowerText.includes("europe") ||
-    lowerText.includes("event") ||
-    lowerText.includes("register")
+    (!buttonPayload &&
+      (lowerText.includes("workshop") ||
+        lowerText.includes("event") ||
+        lowerText.includes("register")))
   ) {
-    await executeImmediateTwoFlows(currentLead.id, { skipFlow1: true });
-    replies.push({
-      kind: "text",
-      body: `Study in Europe Workshop Link: ${db.settings.flow2PaymentLink}`,
-      status: simulateOnly || db.settings.simulationMode || !hasWhatsAppCredentials() ? "simulated" : "sent",
-    });
+    replies.push(
+      await dispatchReply(
+        phone,
+        {
+          kind: "text",
+          body: `Register for the CareerGyan Study in Europe Workshop here:\n${db.settings.flow2PaymentLink}\n\nReply here anytime if you have questions!`,
+        },
+        simulateOnly
+      )
+    );
     return { handled: true, reason: "Study in Europe workshop link sent", phone, replies };
   }
 

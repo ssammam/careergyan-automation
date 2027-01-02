@@ -1,6 +1,11 @@
 import { promises as fs } from "fs";
 import path from "path";
 import crypto from "crypto";
+import {
+  getSanityWriteClient,
+  hasSanityStorage,
+  SANITY_STATE_DOC_ID,
+} from "@/lib/sanity";
 
 export type UserRole = "admin" | "manager" | "care";
 
@@ -318,34 +323,80 @@ async function ensureDbFile(): Promise<void> {
   }
 }
 
+function normalizeDb(parsed: Partial<DatabaseSchema>): DatabaseSchema {
+  const defaults = createDefaultDb();
+  return {
+    users:
+      parsed.users && parsed.users.length > 0 ? parsed.users : defaults.users,
+    leads: (parsed.leads ?? []).map((lead) => ({
+      ...lead,
+      batchId:
+        lead.batchId ||
+        lead.createdAt?.slice(0, 10) ||
+        new Date().toISOString().slice(0, 10),
+      callLogs: lead.callLogs ?? [],
+      paymentStatus: lead.paymentStatus ?? "not_sent",
+      paymentAmountInr: lead.paymentAmountInr ?? 100,
+    })),
+    messages: parsed.messages ?? [],
+    campaigns: parsed.campaigns ?? [],
+    campaignRecipients: parsed.campaignRecipients ?? [],
+    marketingWebhooks:
+      parsed.marketingWebhooks && parsed.marketingWebhooks.length > 0
+        ? parsed.marketingWebhooks
+        : defaults.marketingWebhooks,
+    webhookEvents: parsed.webhookEvents ?? [],
+    settings: {
+      ...defaults.settings,
+      ...(parsed.settings ?? {}),
+    },
+  };
+}
+
+async function readSanityState(): Promise<{ db: DatabaseSchema; rev?: string }> {
+  const client = getSanityWriteClient();
+  const doc = await client.fetch<{
+    _id: string;
+    _rev: string;
+    payload?: string;
+  } | null>(`*[_id == $id][0]{ _id, _rev, payload }`, {
+    id: SANITY_STATE_DOC_ID,
+  });
+
+  if (!doc) {
+    const initial = createDefaultDb();
+    const created = await client.createIfNotExists({
+      _id: SANITY_STATE_DOC_ID,
+      _type: "cgAutomationState",
+      payload: JSON.stringify(initial),
+      updatedAt: new Date().toISOString(),
+    });
+    return { db: initial, rev: created._rev };
+  }
+
+  if (!doc.payload) {
+    return { db: createDefaultDb(), rev: doc._rev };
+  }
+
+  try {
+    const parsed = JSON.parse(doc.payload) as Partial<DatabaseSchema>;
+    return { db: normalizeDb(parsed), rev: doc._rev };
+  } catch {
+    return { db: createDefaultDb(), rev: doc._rev };
+  }
+}
+
 export async function readDb(): Promise<DatabaseSchema> {
+  if (hasSanityStorage()) {
+    const { db } = await readSanityState();
+    return db;
+  }
+
   await ensureDbFile();
   const raw = await fs.readFile(DB_PATH, "utf8");
   try {
     const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
-    const defaults = createDefaultDb();
-    return {
-      users: parsed.users && parsed.users.length > 0 ? parsed.users : defaults.users,
-      leads: (parsed.leads ?? []).map((lead) => ({
-        ...lead,
-        batchId: lead.batchId || lead.createdAt?.slice(0, 10) || new Date().toISOString().slice(0, 10),
-        callLogs: lead.callLogs ?? [],
-        paymentStatus: lead.paymentStatus ?? "not_sent",
-        paymentAmountInr: lead.paymentAmountInr ?? 100,
-      })),
-      messages: parsed.messages ?? [],
-      campaigns: parsed.campaigns ?? [],
-      campaignRecipients: parsed.campaignRecipients ?? [],
-      marketingWebhooks:
-        parsed.marketingWebhooks && parsed.marketingWebhooks.length > 0
-          ? parsed.marketingWebhooks
-          : defaults.marketingWebhooks,
-      webhookEvents: parsed.webhookEvents ?? [],
-      settings: {
-        ...defaults.settings,
-        ...(parsed.settings ?? {}),
-      },
-    };
+    return normalizeDb(parsed);
   } catch {
     return createDefaultDb();
   }
@@ -354,6 +405,36 @@ export async function readDb(): Promise<DatabaseSchema> {
 export async function mutateDb<T>(
   mutator: (db: DatabaseSchema) => Promise<T> | T
 ): Promise<T> {
+  if (hasSanityStorage()) {
+    const client = getSanityWriteClient();
+    const maxAttempts = 4;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const { db, rev } = await readSanityState();
+      const result = await mutator(db);
+
+      try {
+        const patch = client.patch(SANITY_STATE_DOC_ID);
+        if (rev) {
+          patch.ifRevisionId(rev);
+        }
+        await patch
+          .set({
+            payload: JSON.stringify(db),
+            updatedAt: new Date().toISOString(),
+          })
+          .commit();
+        return result;
+      } catch (err) {
+        const isConflict =
+          err instanceof Error && /revision|conflict|409/i.test(err.message);
+        if (!isConflict || attempt === maxAttempts) {
+          throw err;
+        }
+      }
+    }
+  }
+
   const operation = writeQueue.then(async () => {
     const db = await readDb();
     const result = await mutator(db);

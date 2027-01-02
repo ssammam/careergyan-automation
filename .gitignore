@@ -10,7 +10,6 @@
 
 # env files
 .env*
-!.env.example
 
 # local database runtime files
 /data/*.json
@@ -21,3 +20,4 @@
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+/.example

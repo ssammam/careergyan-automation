@@ -45,7 +45,7 @@ function getBrandUrls() {
     booking:
       process.env.CAREERGYAN_BOOKING_URL || "https://www.careergyan.in/#contact",
     counsellorPhone:
-      process.env.CAREERGYAN_COUNSELLOR_PHONE || "+91 90000 00000",
+      process.env.CAREERGYAN_COUNSELLOR_PHONE || "+91 96868 98888",
   };
 }
 
@@ -55,6 +55,45 @@ export function isGreetingMessage(text: string): boolean {
   const greetingRegex =
     /^(hi+|hlo+|hlw+|hey+|hello+|namaste|namaskar(am)?|vanakkam|pranam|hola|good\s*(morning|afternoon|evening|day)|gm|ge|start|menu|help|info|yo)\b/i;
   return greetingRegex.test(clean);
+}
+
+// Reusable 10-row Study Abroad Country List (max allowed by WhatsApp List Messages)
+const COUNTRY_LIST_MAP: Record<string, string> = {
+  USA_CAN: "USA / Canada",
+  AUS_NZ: "Australia / NZ",
+  GER: "Germany",
+  UK_IRE: "UK / Ireland",
+  ITALY: "Italy",
+  SPAIN: "Spain",
+  FRANCE: "France",
+  BALTIC: "Latvia / Lithuania",
+  CENTRAL: "Poland / Slovakia / CZ",
+  OTHER: "Other Country",
+};
+
+function buildCountrySections(prefix: "CG_LOAN_CTY_" | "CG_CC_CTY_"): ListSection[] {
+  return [
+    {
+      title: "Popular Destinations",
+      rows: [
+        { id: `${prefix}USA_CAN`, title: "USA / Canada" },
+        { id: `${prefix}AUS_NZ`, title: "Australia / NZ" },
+        { id: `${prefix}GER`, title: "Germany" },
+        { id: `${prefix}UK_IRE`, title: "UK / Ireland" },
+        { id: `${prefix}ITALY`, title: "Italy" },
+        { id: `${prefix}SPAIN`, title: "Spain" },
+        { id: `${prefix}FRANCE`, title: "France" },
+        { id: `${prefix}BALTIC`, title: "Latvia / Lithuania" },
+        { id: `${prefix}CENTRAL`, title: "Poland / Slovakia / CZ" },
+        { id: `${prefix}OTHER`, title: "Other (Type Country)" },
+      ],
+    },
+  ];
+}
+
+function appendDetail(existing: string | undefined, part: string): string {
+  const clean = (existing || "").trim();
+  return clean ? `${clean} | ${part}` : part;
 }
 
 async function dispatchReply(
@@ -101,7 +140,6 @@ async function dispatchReply(
     }
 
     const waId = response.messages?.[0]?.id;
-    // Persist outbound log without delaying the user-facing reply response
     void appendMessageLog({
       waMessageId: waId,
       phone: to,
@@ -156,14 +194,13 @@ export async function processCareerGyanMessage(input: {
     void markWhatsAppAsRead(input.messageId).catch(() => {});
   }
 
-  // Single DB read for the entire request (cuts 3-4 sequential Sanity round-trips)
+  // Single DB read per request for low latency
   const db = await readDb();
   const existingLead = db.leads.find((l) => l.phone === phone);
   const isNew = !existingLead;
   const shouldSimulate =
     simulateOnly || db.settings.simulationMode || !hasWhatsAppCredentials();
 
-  // Log inbound message + ensure lead exists in parallel (single commit path)
   const inboundLogPromise = appendMessageLog({
     waMessageId: input.messageId,
     phone,
@@ -186,6 +223,7 @@ export async function processCareerGyanMessage(input: {
     name: profileName,
     interest: "general" as LeadInterest,
     subInterest: undefined,
+    details: undefined,
     stage: "new" as const,
     source: "whatsapp_inbound" as const,
     batchId: nowIso.slice(0, 10),
@@ -212,6 +250,56 @@ export async function processCareerGyanMessage(input: {
   const query = (buttonPayload || incomingText).toUpperCase();
   const lowerText = incomingText.toLowerCase();
   const replies: OutboundPreview[] = [];
+
+  async function saveLeadDetails(patch: {
+    interest?: LeadInterest;
+    subInterest?: string;
+    detailPart?: string;
+    stage?: typeof currentLead.stage;
+  }) {
+    await mutateDb((draft) => {
+      const target = draft.leads.find((l) => l.phone === phone);
+      if (!target) return;
+      if (patch.interest) target.interest = patch.interest;
+      if (patch.subInterest) target.subInterest = patch.subInterest;
+      if (patch.detailPart) {
+        target.details = appendDetail(target.details, patch.detailPart);
+      }
+      if (patch.stage) target.stage = patch.stage;
+      target.lastInboundAt = nowIso;
+      target.updatedAt = nowIso;
+    }).catch(() => {});
+  }
+
+  async function sendLoanAmountMenu(countryLabel?: string): Promise<FlowExecutionResult> {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Education Loan Amount",
+          body: `${countryLabel ? `Country: *${countryLabel}*\n\n` : ""}How much education loan are you looking for?`,
+          footer: "Select an amount range",
+          listButtonText: "Select Amount",
+          sections: [
+            {
+              title: "Loan Requirement",
+              rows: [
+                { id: "CG_LOAN_AMT_10", title: "Up to ₹10 Lakh" },
+                { id: "CG_LOAN_AMT_25_50", title: "₹25 - 50 Lakh" },
+                { id: "CG_LOAN_AMT_50P", title: "₹50 Lakh+" },
+                { id: "CG_LOAN_AMT_OTHER", title: "Others" },
+              ],
+            },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Education loan amount menu sent", phone, replies };
+  }
 
   // Shared helper: always sends the same native WhatsApp Flow booking form
   // (or falls back to Full Name -> clock time-slot list if WHATSAPP_BOOK_CALL_FLOW_ID is unset)
@@ -293,21 +381,23 @@ export async function processCareerGyanMessage(input: {
 
   // Opt-out handling
   if (["STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT"].includes(query)) {
-    await upsertLead({ phone, name: profileName, optedIn: false, lastInboundAt: nowIso });
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "text",
           body: "You have been opted out of CareerGyan WhatsApp updates. Reply START anytime if you'd like to resume career guidance.",
         },
         shouldSimulate
-      )
-    );
+      ),
+      upsertLead({ phone, name: profileName, optedIn: false, lastInboundAt: nowIso }).catch(() => {}),
+      inboundLogPromise,
+    ]);
+    replies.push(reply);
     return { handled: true, reason: "Opt-out processed", phone, replies };
   }
 
-  // Workshop / registration link quick trigger (never hijack interactive menu selections like CG_ABROAD_EU)
+  // Workshop / registration link quick trigger (never hijack interactive menu selections)
   if (
     query === "CG_PAY_100" ||
     (!buttonPayload &&
@@ -315,55 +405,99 @@ export async function processCareerGyanMessage(input: {
         lowerText.includes("event") ||
         lowerText.includes("register")))
   ) {
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "text",
           body: `Register for the CareerGyan Study in Europe Workshop here:\n${db.settings.flow2PaymentLink}\n\nReply here anytime if you have questions!`,
         },
         shouldSimulate
-      )
-    );
+      ),
+      inboundLogPromise,
+      leadEnsurePromise,
+    ]);
+    replies.push(reply);
     return { handled: true, reason: "Study in Europe workshop link sent", phone, replies };
   }
 
-  // Greeting / Main Menu
+  // ════════════════════════════════════════
+  // MAIN MENU (5 Core Options + Book Call)
+  // ════════════════════════════════════════
   if (
     isGreetingMessage(incomingText) ||
     query === "CG_MAIN_MENU" ||
     query === "START" ||
     query === "MENU"
   ) {
-    await upsertLead({
-      phone,
-      name: profileName,
-      stage: currentLead.stage === "awaiting_name" || currentLead.stage === "awaiting_details" ? "new" : currentLead.stage,
-      optedIn: true,
-      lastInboundAt: nowIso,
-    });
-
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
-          kind: "buttons",
+          kind: "list",
           header: "Welcome to CareerGyan",
-          body: `Hi ${profileName}! We help students & professionals with personalized Career Counselling, Study Abroad admissions, and Exam/Course roadmaps.\n\nWhat would you like help with today?`,
-          footer: "Select an option below",
-          buttons: [
-            { id: "CG_COUNSELLING", title: "Career Counselling" },
-            { id: "CG_ABROAD", title: "Study Abroad" },
-            { id: "CG_MORE", title: "Exams & Book Call" },
+          body: `Hi ${profileName}! Welcome to CareerGyan.\n\nPlease choose a service below:`,
+          footer: "Tap Explore Services to view all options",
+          listButtonText: "Explore Services",
+          sections: [
+            {
+              title: "CareerGyan Services",
+              rows: [
+                {
+                  id: "CG_COUNSELLING",
+                  title: "Career Counselling",
+                  description: "Higher education or job guidance (India & Abroad)",
+                },
+                {
+                  id: "CG_ABROAD",
+                  title: "Study Abroad",
+                  description: "Global admissions, visas & scholarships",
+                },
+                {
+                  id: "CG_TEST_PREP",
+                  title: "Test Prep & Training",
+                  description: "IELTS, GRE, TOEFL, Duolingo, GMAT, SAT, CLAT",
+                },
+                {
+                  id: "CG_FOREIGN_LANG",
+                  title: "Foreign Language",
+                  description: "German, French, Spanish & Italian classes",
+                },
+                {
+                  id: "CG_EDU_LOAN",
+                  title: "Education Loan",
+                  description: "India & Abroad education loan assistance",
+                },
+                {
+                  id: "CG_BOOK_CALL",
+                  title: "Book 1-on-1 Call",
+                  description: "Schedule a consultation with our team",
+                },
+              ],
+            },
           ],
         },
         shouldSimulate
-      )
-    );
+      ),
+      inboundLogPromise,
+      upsertLead({
+        phone,
+        name: profileName,
+        stage:
+          currentLead.stage === "awaiting_name" ||
+          currentLead.stage === "awaiting_details" ||
+          currentLead.stage === "awaiting_cibil" ||
+          currentLead.stage === "awaiting_country"
+            ? "new"
+            : currentLead.stage,
+        optedIn: true,
+        lastInboundAt: nowIso,
+      }).catch(() => {}),
+    ]);
+    replies.push(reply);
 
-    // For brand-new WhatsApp leads, also send Flow 2 (Study in Europe workshop link) if enabled
     if (isNew && db.settings.flow2Enabled) {
-      await executeImmediateTwoFlows(currentLead.id, { skipFlow1: true });
+      await executeImmediateTwoFlows(currentLead.id, { skipFlow1: true }).catch(() => {});
       replies.push({
         kind: "text",
         body: `Register for the Study in Europe Workshop: ${db.settings.flow2PaymentLink}`,
@@ -371,117 +505,706 @@ export async function processCareerGyanMessage(input: {
       });
     }
 
-    return { handled: true, reason: "Welcome menu sent", phone, replies };
+    return { handled: true, reason: "Main menu sent", phone, replies };
   }
 
-  // Flow 1: Career Counselling
+  // ════════════════════════════════════════
+  // OPTION 3: TEST PREP & TRAINING
+  // IELTS, GRE, TOEFL, Duolingo, GMAT, SAT, CLAT
+  // ════════════════════════════════════════
   if (
-    query === "CG_COUNSELLING" ||
-    lowerText.includes("counselling") ||
-    lowerText.includes("counseling") ||
-    lowerText.includes("stream") ||
-    lowerText.includes("career guidance")
+    query === "CG_TEST_PREP" ||
+    query === "CG_EXAMS" ||
+    (!buttonPayload &&
+      (lowerText.includes("test prep") ||
+        lowerText.includes("ielts") ||
+        lowerText.includes("toefl") ||
+        lowerText.includes("duolingo") ||
+        lowerText.includes("gmat") ||
+        lowerText.includes("gre") ||
+        lowerText.includes("sat") ||
+        lowerText.includes("clat")))
   ) {
-    await upsertLead({
-      phone,
-      name: profileName,
-      interest: "career_counselling",
-      subInterest: "1-on-1 Career Counselling",
-      lastInboundAt: nowIso,
-    });
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Test Prep & Training",
+          body: "Select the exam you are preparing for:",
+          footer: "CareerGyan Training Programs",
+          listButtonText: "Select Exam",
+          sections: [
+            {
+              title: "Available Test Prep",
+              rows: [
+                { id: "CG_TEST_IELTS", title: "IELTS" },
+                { id: "CG_TEST_GRE", title: "GRE" },
+                { id: "CG_TEST_TOEFL", title: "TOEFL" },
+                { id: "CG_TEST_DUOLINGO", title: "Duolingo" },
+                { id: "CG_TEST_GMAT", title: "GMAT" },
+                { id: "CG_TEST_SAT", title: "SAT" },
+                { id: "CG_TEST_CLAT", title: "CLAT" },
+              ],
+            },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ interest: "courses_exams", subInterest: "Test Prep & Training" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Test Prep menu sent", phone, replies };
+  }
 
-    replies.push(
-      await dispatchReply(
+  if (query.startsWith("CG_TEST_")) {
+    const testMap: Record<string, string> = {
+      CG_TEST_IELTS: "IELTS",
+      CG_TEST_GRE: "GRE",
+      CG_TEST_TOEFL: "TOEFL",
+      CG_TEST_DUOLINGO: "Duolingo",
+      CG_TEST_GMAT: "GMAT",
+      CG_TEST_SAT: "SAT",
+      CG_TEST_CLAT: "CLAT",
+    };
+    const chosenTest = testMap[query] || incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "buttons",
-          header: "Career Counselling",
-          body: `CareerGyan Personalized Guidance:\n\nâ€¢ 1-on-1 Career Counselling for School, UG & Working Professionals\nâ€¢ Scientific Psychometric & Aptitude Assessment\nâ€¢ College & Stream Shortlisting across India\n\nExplore more: ${urls.website}`,
-          footer: "Choose your next step",
+          header: `${chosenTest} Preparation`,
+          body: `Great choice! CareerGyan offers structured coaching, mock tests & expert mentorship for *${chosenTest}*.\n\nWould you like to book a counselling call with our trainer?`,
           buttons: [
-            { id: "CG_PSYCHOMETRIC", title: "Psychometric Test" },
-            { id: "CG_BOOK_CALL", title: "Book Counsellor" },
+            { id: "CG_BOOK_CALL", title: "Book Call" },
+            { id: "CG_TEST_PREP", title: "Other Exams" },
             { id: "CG_MAIN_MENU", title: "Main Menu" },
           ],
         },
         shouldSimulate
-      )
-    );
-
-    return { handled: true, reason: "Career counselling flow", phone, replies };
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        interest: "courses_exams",
+        subInterest: `Test Prep: ${chosenTest}`,
+        detailPart: `Exam: ${chosenTest}`,
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Test Prep selected (${chosenTest})`, phone, replies };
   }
 
-  // Flow 2: Study Abroad
+  // ════════════════════════════════════════
+  // OPTION 4: FOREIGN LANGUAGE
+  // German, French, Spanish, Italian
+  // ════════════════════════════════════════
   if (
-    query === "CG_ABROAD" ||
-    lowerText.includes("abroad") ||
-    lowerText.includes("overseas") ||
-    lowerText.includes("visa") ||
-    lowerText.includes("ielts")
+    query === "CG_FOREIGN_LANG" ||
+    (!buttonPayload &&
+      (lowerText.includes("foreign language") ||
+        lowerText.includes("german") ||
+        lowerText.includes("french") ||
+        lowerText.includes("spanish") ||
+        lowerText.includes("italian")))
   ) {
-    await upsertLead({
-      phone,
-      name: profileName,
-      interest: "study_abroad",
-      subInterest: "Overseas Education",
-      lastInboundAt: nowIso,
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Foreign Language Courses",
+          body: "Choose the foreign language you would like to learn:",
+          footer: "Certified trainers · Online & Offline",
+          listButtonText: "Select Language",
+          sections: [
+            {
+              title: "Available Languages",
+              rows: [
+                { id: "CG_LANG_GERMAN", title: "German" },
+                { id: "CG_LANG_FRENCH", title: "French" },
+                { id: "CG_LANG_SPANISH", title: "Spanish" },
+                { id: "CG_LANG_ITALIAN", title: "Italian" },
+              ],
+            },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ interest: "courses_exams", subInterest: "Foreign Language" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Foreign Language menu sent", phone, replies };
+  }
+
+  if (query.startsWith("CG_LANG_")) {
+    const langMap: Record<string, string> = {
+      CG_LANG_GERMAN: "German",
+      CG_LANG_FRENCH: "French",
+      CG_LANG_SPANISH: "Spanish",
+      CG_LANG_ITALIAN: "Italian",
+    };
+    const chosenLang = langMap[query] || incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: `${chosenLang} Language`,
+          body: `Thank you for choosing *${chosenLang}*! Our certified trainers offer beginner-to-advanced batches tailored for study abroad and careers.\n\nWould you like to book a call to get batch details?`,
+          buttons: [
+            { id: "CG_BOOK_CALL", title: "Book Call" },
+            { id: "CG_FOREIGN_LANG", title: "Other Languages" },
+            { id: "CG_MAIN_MENU", title: "Main Menu" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        interest: "courses_exams",
+        subInterest: `Foreign Language: ${chosenLang}`,
+        detailPart: `Language: ${chosenLang}`,
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Foreign Language selected (${chosenLang})`, phone, replies };
+  }
+
+  // ════════════════════════════════════════
+  // OPTION 5: EDUCATION LOAN
+  // Bachelors/Masters -> Course -> India (direct booking) / Abroad (country) -> Amount -> Thank you + CIBIL score
+  // ════════════════════════════════════════
+  if (
+    query === "CG_EDU_LOAN" ||
+    (!buttonPayload && lowerText.includes("loan"))
+  ) {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Education Loan",
+          body: "Let's check the best education loan options for you.\n\nWhich degree level are you applying for?",
+          buttons: [
+            { id: "CG_LOAN_DEG_BACH", title: "Bachelors" },
+            { id: "CG_LOAN_DEG_MAST", title: "Masters" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ interest: "general", subInterest: "Education Loan" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Education loan degree step sent", phone, replies };
+  }
+
+  if (query === "CG_LOAN_DEG_BACH" || query === "CG_LOAN_DEG_MAST") {
+    const deg = query === "CG_LOAN_DEG_BACH" ? "Bachelors" : "Masters";
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Select Your Course",
+          body: `Degree: *${deg}*\n\nWhich course / stream are you pursuing?`,
+          listButtonText: "Select Course",
+          sections: [
+            {
+              title: "Course / Stream",
+              rows: [
+                { id: "CG_LOAN_CRS_COMM", title: "Commerce" },
+                { id: "CG_LOAN_CRS_ENG", title: "Engineering" },
+                { id: "CG_LOAN_CRS_MED", title: "MBBS / Dental" },
+                { id: "CG_LOAN_CRS_MGMT", title: "Management Courses" },
+                { id: "CG_LOAN_CRS_OTHER", title: "Other Course" },
+              ],
+            },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        subInterest: `Education Loan (${deg})`,
+        detailPart: `Loan Degree: ${deg}`,
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Education loan course step sent (${deg})`, phone, replies };
+  }
+
+  if (query.startsWith("CG_LOAN_CRS_")) {
+    const crsMap: Record<string, string> = {
+      CG_LOAN_CRS_COMM: "Commerce",
+      CG_LOAN_CRS_ENG: "Engineering",
+      CG_LOAN_CRS_MED: "MBBS / Dental",
+      CG_LOAN_CRS_MGMT: "Management Courses",
+      CG_LOAN_CRS_OTHER: "Other Course",
+    };
+    const crs = crsMap[query] || incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Study Destination",
+          body: `Course: *${crs}*\n\nAre you planning to study in *India* or *Abroad*?`,
+          buttons: [
+            { id: "CG_LOAN_LOC_INDIA", title: "India" },
+            { id: "CG_LOAN_LOC_ABROAD", title: "Abroad" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: `Loan Course: ${crs}` }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Education loan location step sent (${crs})`, phone, replies };
+  }
+
+  if (query === "CG_LOAN_LOC_INDIA") {
+    await saveLeadDetails({ detailPart: "Loan Location: India" });
+    return sendUnifiedBookingForm({
+      interest: "book_call",
+      subInterest: "Education Loan - India",
+      introText:
+        "Great! For *India Education Loans*, please fill in our quick call form so our loan specialist can call you back.",
+      reason: "Education loan India -> direct booking form",
+    });
+  }
+
+  if (query === "CG_LOAN_LOC_ABROAD") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Select Country",
+          body: "Which country are you planning to study in?",
+          listButtonText: "Select Country",
+          sections: buildCountrySections("CG_LOAN_CTY_"),
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: "Loan Location: Abroad" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Education loan abroad country list sent", phone, replies };
+  }
+
+  if (query.startsWith("CG_LOAN_CTY_")) {
+    const key = query.replace("CG_LOAN_CTY_", "");
+    if (key === "OTHER") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "text",
+            body: "Please type the *country name* you are planning to study in:",
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+        saveLeadDetails({ stage: "awaiting_country", subInterest: "Education Loan - Abroad" }),
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Education loan awaiting custom country", phone, replies };
+    }
+    const country = COUNTRY_LIST_MAP[key] || incomingText;
+    await saveLeadDetails({ detailPart: `Loan Country: ${country}` });
+    return sendLoanAmountMenu(country);
+  }
+
+  if (query.startsWith("CG_LOAN_AMT_")) {
+    const amtMap: Record<string, string> = {
+      CG_LOAN_AMT_10: "Up to ₹10 Lakh",
+      CG_LOAN_AMT_25_50: "₹25 - 50 Lakh",
+      CG_LOAN_AMT_50P: "₹50 Lakh+",
+      CG_LOAN_AMT_OTHER: "Others",
+    };
+    const amt = amtMap[query] || incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "text",
+          body: `Thank you! Our Education Loan team will contact you shortly.\n\n• Selected Loan Amount: *${amt}*\n\nKindly share your *CIBIL score* if available (reply with your score, or reply *Skip*):`,
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        detailPart: `Loan Amount: ${amt}`,
+        stage: "awaiting_cibil",
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Education loan amount saved (${amt}), awaiting CIBIL`, phone, replies };
+  }
+
+  // Handle CIBIL score reply -> saved to lead.details (DB + Dashboard + CSV!)
+  if (currentLead.stage === "awaiting_cibil") {
+    const cibilVal = lowerText === "skip" || lowerText === "na" ? "Not shared" : incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Thank You ✓",
+          body: `Thank you! Your Education Loan enquiry is saved.\n\n• CIBIL Score: *${cibilVal}*\n• Helpline: ${urls.counsellorPhone}\n\nOur team will contact you shortly.`,
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        detailPart: `CIBIL Score: ${cibilVal}`,
+        stage: "booked",
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `CIBIL score saved (${cibilVal})`, phone, replies };
+  }
+
+  // ════════════════════════════════════════
+  // OPTION 1: CAREER COUNSELLING
+  // Higher Ed (Bachelors/Masters -> India/Abroad -> Field -> Country if Abroad) OR Job (India/Abroad -> Country if Abroad)
+  // ════════════════════════════════════════
+  if (
+    query === "CG_COUNSELLING" ||
+    (!buttonPayload &&
+      (lowerText.includes("counselling") ||
+        lowerText.includes("counseling") ||
+        lowerText.includes("career guidance")))
+  ) {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Career Counselling",
+          body: "What are you looking for guidance on?",
+          buttons: [
+            { id: "CG_CC_HIGHER", title: "Higher Education" },
+            { id: "CG_CC_JOB", title: "Job" },
+            { id: "CG_MAIN_MENU", title: "Main Menu" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ interest: "career_counselling", subInterest: "Career Counselling" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Career Counselling goal step sent", phone, replies };
+  }
+
+  if (query === "CG_CC_JOB") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Job Guidance",
+          body: "Where are you looking for job opportunities?",
+          buttons: [
+            { id: "CG_CC_JOB_INDIA", title: "India" },
+            { id: "CG_CC_JOB_ABROAD", title: "Abroad" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ subInterest: "Career Counselling - Job", detailPart: "Goal: Job" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Career Counselling Job location step sent", phone, replies };
+  }
+
+  if (query === "CG_CC_JOB_INDIA") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Thank You ✓",
+          body: `Thank you! Our CareerGyan team will get back to you shortly for *Job Guidance in India*.\n\n• Helpline: ${urls.counsellorPhone}`,
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: "Location: India", stage: "booked" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Career Counselling Job India completed", phone, replies };
+  }
+
+  if (query === "CG_CC_JOB_ABROAD") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Choose Country",
+          body: "Which country are you interested in working in?",
+          listButtonText: "Select Country",
+          sections: buildCountrySections("CG_CC_CTY_"),
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: "Location: Abroad" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Career Counselling Job Abroad country list sent", phone, replies };
+  }
+
+  if (query === "CG_CC_HIGHER") {
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Higher Education",
+          body: "Which degree level are you planning for?",
+          buttons: [
+            { id: "CG_CC_DEG_BACH", title: "Bachelors" },
+            { id: "CG_CC_DEG_MAST", title: "Masters" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({
+        subInterest: "Career Counselling - Higher Ed",
+        detailPart: "Goal: Higher Education",
+      }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: "Career Counselling Higher Ed degree step sent", phone, replies };
+  }
+
+  if (query === "CG_CC_DEG_BACH" || query === "CG_CC_DEG_MAST") {
+    const deg = query === "CG_CC_DEG_BACH" ? "Bachelors" : "Masters";
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "India or Abroad?",
+          body: `Degree: *${deg}*\n\nWhere would you like to study?`,
+          buttons: [
+            { id: "CG_CC_LOC_INDIA", title: "India" },
+            { id: "CG_CC_LOC_ABROAD", title: "Abroad" },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: `Degree: ${deg}` }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Higher Ed location step sent (${deg})`, phone, replies };
+  }
+
+  if (query === "CG_CC_LOC_INDIA" || query === "CG_CC_LOC_ABROAD") {
+    const loc = query === "CG_CC_LOC_INDIA" ? "India" : "Abroad";
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "list",
+          header: "Select Your Field",
+          body: `Location: *${loc}*\n\nWhich field / stream are you interested in?`,
+          listButtonText: "Select Field",
+          sections: [
+            {
+              title: "Study Fields",
+              rows: [
+                { id: "CG_CC_FLD_MED", title: "Medical" },
+                { id: "CG_CC_FLD_ENG", title: "Engineering" },
+                { id: "CG_CC_FLD_COMM", title: "Commerce" },
+                { id: "CG_CC_FLD_ARTS", title: "Arts" },
+                { id: "CG_CC_FLD_ECON", title: "Economics" },
+                { id: "CG_CC_FLD_PSYCH", title: "Psychology" },
+                { id: "CG_CC_FLD_SCI", title: "Nursing / Applied Sci." },
+              ],
+            },
+          ],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: `Location: ${loc}` }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Higher Ed field menu sent (${loc})`, phone, replies };
+  }
+
+  if (query.startsWith("CG_CC_FLD_")) {
+    const fldMap: Record<string, string> = {
+      CG_CC_FLD_MED: "Medical",
+      CG_CC_FLD_ENG: "Engineering",
+      CG_CC_FLD_COMM: "Commerce",
+      CG_CC_FLD_ARTS: "Arts",
+      CG_CC_FLD_ECON: "Economics",
+      CG_CC_FLD_PSYCH: "Psychology",
+      CG_CC_FLD_SCI: "Nursing / Applied Science",
+    };
+    const field = fldMap[query] || incomingText;
+    const isAbroad = (currentLead.details || "").includes("Location: Abroad");
+
+    if (isAbroad) {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "list",
+            header: "Choose Country",
+            body: `Field: *${field}*\n\nWhich country would you prefer?`,
+            listButtonText: "Select Country",
+            sections: buildCountrySections("CG_CC_CTY_"),
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+        saveLeadDetails({ detailPart: `Field: ${field}` }),
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: `Higher Ed field saved (${field}), country list sent`, phone, replies };
+    }
+
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Thank You ✓",
+          body: `Thank you! Our CareerGyan team will get back to you shortly.\n\n• Field: *${field}* (India)\n• Helpline: ${urls.counsellorPhone}`,
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: `Field: ${field}`, stage: "booked" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Higher Ed India completed (${field})`, phone, replies };
+  }
+
+  if (query.startsWith("CG_CC_CTY_")) {
+    const key = query.replace("CG_CC_CTY_", "");
+    if (key === "OTHER") {
+      const [reply] = await Promise.all([
+        dispatchReply(
+          phone,
+          {
+            kind: "text",
+            body: "Please type your *preferred country name*:",
+          },
+          shouldSimulate
+        ),
+        inboundLogPromise,
+        saveLeadDetails({ stage: "awaiting_country" }),
+      ]);
+      replies.push(reply);
+      return { handled: true, reason: "Career Counselling awaiting custom country", phone, replies };
+    }
+    const country = COUNTRY_LIST_MAP[key] || incomingText;
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Thank You ✓",
+          body: `Thank you! Our CareerGyan team will get back to you shortly.\n\n• Preferred Country: *${country}*\n• Helpline: ${urls.counsellorPhone}`,
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ detailPart: `Country: ${country}`, stage: "booked" }),
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Career Counselling completed (${country})`, phone, replies };
+  }
+
+  // Handle typed custom country for either Education Loan OR Career Counselling
+  if (currentLead.stage === "awaiting_country" && incomingText.length >= 2) {
+    const isLoan = (currentLead.subInterest || "").toLowerCase().includes("loan");
+    await saveLeadDetails({
+      detailPart: `Country: ${incomingText}`,
+      stage: isLoan ? "contacted" : "booked",
     });
 
-    replies.push(
-      await dispatchReply(
+    if (isLoan) {
+      return sendLoanAmountMenu(incomingText);
+    }
+
+    const [reply] = await Promise.all([
+      dispatchReply(
+        phone,
+        {
+          kind: "buttons",
+          header: "Thank You ✓",
+          body: `Thank you! Our CareerGyan team will get back to you shortly.\n\n• Preferred Country: *${incomingText}*\n• Helpline: ${urls.counsellorPhone}`,
+          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
+        },
+        shouldSimulate
+      ),
+      inboundLogPromise,
+    ]);
+    replies.push(reply);
+    return { handled: true, reason: `Custom country saved (${incomingText})`, phone, replies };
+  }
+
+  // ════════════════════════════════════════
+  // OPTION 2: STUDY ABROAD
+  // ════════════════════════════════════════
+  if (
+    query === "CG_ABROAD" ||
+    (!buttonPayload &&
+      (lowerText.includes("abroad") ||
+        lowerText.includes("overseas") ||
+        lowerText.includes("visa")))
+  ) {
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "list",
           header: "Study Abroad with CareerGyan",
-          body: `Plan your global degree across USA, UK, Canada, Australia, Germany & Ireland.\n\nWe assist with University Shortlisting, SOP/LOR review, Scholarships, Education Loans & Visa Prep.\nWebsite: ${urls.studyAbroad}`,
+          body: `Plan your global degree across USA, UK, Canada, Australia, Germany, Ireland & Europe.\nWebsite: ${urls.studyAbroad}`,
           footer: "Pick your preferred destination",
           listButtonText: "Select Country",
           sections: [
             {
               title: "Top Study Destinations",
               rows: [
-                {
-                  id: "CG_ABROAD_USA_UK",
-                  title: "USA / UK / Ireland",
-                  description: "STEM, MBA & Russell Group / Ivy pathways",
-                },
-                {
-                  id: "CG_ABROAD_CAN_AUS",
-                  title: "Canada / Australia",
-                  description: "PR-friendly programs & co-op degrees",
-                },
-                {
-                  id: "CG_ABROAD_EU",
-                  title: "Germany / Europe",
-                  description: "Low-tuition public universities & tech tracks",
-                },
-              ],
-            },
-            {
-              title: "Next Steps",
-              rows: [
-                {
-                  id: "CG_BOOK_CALL",
-                  title: "Book Study Abroad Call",
-                  description: "Speak with an overseas education counsellor",
-                },
-                {
-                  id: "CG_MAIN_MENU",
-                  title: "Back to Main Menu",
-                  description: "Explore all CareerGyan services",
-                },
+                { id: "CG_ABROAD_USA_UK", title: "USA / UK / Ireland" },
+                { id: "CG_ABROAD_CAN_AUS", title: "Canada / Australia" },
+                { id: "CG_ABROAD_EU", title: "Germany / Europe" },
+                { id: "CG_BOOK_CALL", title: "Book Study Abroad Call" },
+                { id: "CG_MAIN_MENU", title: "Back to Main Menu" },
               ],
             },
           ],
         },
         shouldSimulate
-      )
-    );
-
+      ),
+      inboundLogPromise,
+      saveLeadDetails({ interest: "study_abroad", subInterest: "Overseas Education" }),
+    ]);
+    replies.push(reply);
     return { handled: true, reason: "Study abroad flow", phone, replies };
   }
 
-  // Study Abroad Destination Sub-Selections -> same unified booking form
   if (
     query === "CG_ABROAD_USA_UK" ||
     query === "CG_ABROAD_CAN_AUS" ||
@@ -497,129 +1220,9 @@ export async function processCareerGyanMessage(input: {
     return sendUnifiedBookingForm({
       interest: "study_abroad",
       subInterest: destination,
-      introText: `Great choice â€” ${destination} offers strong admissions & scholarship options! Tap *Fill Call Form* below to share what you need and pick a callback time.`,
+      introText: `Great choice — ${destination} offers strong admissions & scholarship options! Tap *Fill Call Form* below to share what you need and pick a callback time.`,
       reason: `Study abroad destination (${destination})`,
     });
-  }
-
-  // Flow 3: Courses, Exams & More Options List
-  if (
-    query === "CG_MORE" ||
-    query === "CG_EXAMS" ||
-    lowerText.includes("course") ||
-    lowerText.includes("exam") ||
-    lowerText.includes("jee") ||
-    lowerText.includes("neet") ||
-    lowerText.includes("cet") ||
-    lowerText.includes("mba") ||
-    lowerText.includes("nism")
-  ) {
-    await upsertLead({
-      phone,
-      name: profileName,
-      interest: "courses_exams",
-      lastInboundAt: nowIso,
-    });
-
-    replies.push(
-      await dispatchReply(
-        phone,
-        {
-          kind: "list",
-          header: "Courses, Exams & Booking",
-          body: "Choose what you would like to explore with CareerGyan:",
-          footer: "Tap a topic below",
-          listButtonText: "Explore Options",
-          sections: [
-            {
-              title: "Exams & Predictors",
-              rows: [
-                {
-                  id: "CG_EXAM_ENG_MED",
-                  title: "JEE / NEET / MHT-CET",
-                  description: "College predictor, cutoffs & admission roadmap",
-                },
-                {
-                  id: "CG_EXAM_PRO",
-                  title: "MBA / UPSC / NISM Prep",
-                  description: "Professional certifications & career tracks",
-                },
-                {
-                  id: "CG_PSYCHOMETRIC",
-                  title: "Psychometric Assessment",
-                  description: "Discover strengths & best-fit career options",
-                },
-              ],
-            },
-            {
-              title: "Talk to CareerGyan",
-              rows: [
-                {
-                  id: "CG_BOOK_CALL",
-                  title: "Book 1-on-1 Counsellor",
-                  description: "Schedule a callback from our counselling team",
-                },
-              ],
-            },
-          ],
-        },
-        shouldSimulate
-      )
-    );
-
-    return { handled: true, reason: "Courses and exams list sent", phone, replies };
-  }
-
-  // Specific Exam / Psychometric Sub-Flows
-  if (
-    query === "CG_PSYCHOMETRIC" ||
-    query === "CG_EXAM_ENG_MED" ||
-    query === "CG_EXAM_PRO"
-  ) {
-    const topicMap: Record<string, { interest: LeadInterest; label: string; info: string }> = {
-      CG_PSYCHOMETRIC: {
-        interest: "career_counselling",
-        label: "Aptitude & Psychometric Test",
-        info: `CareerGyan's Psychometric & Aptitude Assessment maps your strengths, personality & career fit across 1000+ career paths.\n\nExplore tests at: ${urls.website}`,
-      },
-      CG_EXAM_ENG_MED: {
-        interest: "courses_exams",
-        label: "JEE / NEET / MHT-CET Guidance",
-        info: `Get percentile & rank-based College Predictor insights, cutoff guidance, and admission counselling for Engineering & Medical seats.\n\nCheck tools at: ${urls.website}`,
-      },
-      CG_EXAM_PRO: {
-        interest: "courses_exams",
-        label: "MBA / UPSC / NISM Certifications",
-        info: `Get structured guidance on MBA admissions, government exam roadmaps, and practical NISM finance certifications.\n\nLearn more at: ${urls.website}`,
-      },
-    };
-
-    const chosen = topicMap[query];
-    await upsertLead({
-      phone,
-      name: profileName,
-      interest: chosen.interest,
-      subInterest: chosen.label,
-      lastInboundAt: nowIso,
-    });
-
-    replies.push(
-      await dispatchReply(
-        phone,
-        {
-          kind: "buttons",
-          header: chosen.label,
-          body: `${chosen.info}\n\nWould you like to book a free counselling callback?`,
-          buttons: [
-            { id: "CG_BOOK_CALL", title: "Book Counsellor" },
-            { id: "CG_MAIN_MENU", title: "Main Menu" },
-          ],
-        },
-        shouldSimulate
-      )
-    );
-
-    return { handled: true, reason: `Sub-flow: ${chosen.label}`, phone, replies };
   }
 
   // Native WhatsApp Flow Form Submission (nfm_reply)
@@ -635,7 +1238,7 @@ export async function processCareerGyanMessage(input: {
       career_counselling: { interest: "career_counselling", label: "Career Counselling" },
       study_abroad: { interest: "study_abroad", label: "Study Abroad" },
       europe_workshop: { interest: "study_abroad", label: "Study in Europe Workshop" },
-      courses_exams: { interest: "courses_exams", label: "JEE / NEET / Exams" },
+      courses_exams: { interest: "courses_exams", label: "Test Prep / Courses" },
     };
     const mapped = interestLabelMap[rawInterest] || {
       interest: "book_call" as LeadInterest,
@@ -643,46 +1246,46 @@ export async function processCareerGyanMessage(input: {
     };
 
     const scheduledStr = preferredDate
-      ? `${preferredDate} Â· ${preferredTime}`
+      ? `${preferredDate} · ${preferredTime}`
       : preferredTime;
 
-    await mutateDb((draft) => {
-      const target = draft.leads.find((l) => l.phone === phone);
-      if (target) {
-        target.name = fullName;
-        target.interest = mapped.interest;
-        target.subInterest = mapped.label;
-        target.stage = "booked";
-        target.scheduledFollowUpAt = scheduledStr;
-        target.details = [
-          cityEdu ? `Profile: ${cityEdu}` : "",
-          `Preferred Call Time: ${scheduledStr}`,
-        ]
-          .filter(Boolean)
-          .join(" | ");
-        target.lastInboundAt = nowIso;
-        target.updatedAt = nowIso;
-      }
-    });
-
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "buttons",
-          header: "Call Scheduled âœ“",
-          body: `Thank you, ${fullName}! Your CareerGyan call is scheduled.\n\nâ€¢ Topic: ${mapped.label}${cityEdu ? `\nâ€¢ Details: ${cityEdu}` : ""}\nâ€¢ Preferred Time: ðŸ•’ ${scheduledStr}\nâ€¢ Helpline: ${urls.counsellorPhone}\nâ€¢ Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out to you shortly.`,
+          header: "Call Scheduled ✓",
+          body: `Thank you, ${fullName}! Your CareerGyan call is scheduled.\n\n• Topic: ${mapped.label}${cityEdu ? `\n• Details: ${cityEdu}` : ""}\n• Preferred Time: 🕒 ${scheduledStr}\n• Helpline: ${urls.counsellorPhone}\n• Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out to you shortly.`,
           footer: "Need anything else?",
           buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
         },
         shouldSimulate
-      )
-    );
-
+      ),
+      inboundLogPromise,
+      mutateDb((draft) => {
+        const target = draft.leads.find((l) => l.phone === phone);
+        if (target) {
+          target.name = fullName;
+          target.interest = mapped.interest;
+          target.subInterest = mapped.label;
+          target.stage = "booked";
+          target.scheduledFollowUpAt = scheduledStr;
+          target.details = appendDetail(
+            target.details,
+            [cityEdu ? `Profile: ${cityEdu}` : "", `Preferred Call Time: ${scheduledStr}`]
+              .filter(Boolean)
+              .join(" | ")
+          );
+          target.lastInboundAt = nowIso;
+          target.updatedAt = nowIso;
+        }
+      }).catch(() => {}),
+    ]);
+    replies.push(reply);
     return { handled: true, reason: "WhatsApp Flow booking saved", phone, replies };
   }
 
-  // Flow 4: Book a Counsellor Call / Meeting / Consultation -> unified booking form
+  // Unified booking / consultation / meeting trigger
   if (
     query === "CG_BOOK_CALL" ||
     lowerText.includes("book") ||
@@ -700,59 +1303,54 @@ export async function processCareerGyanMessage(input: {
     });
   }
 
-  // Lead Capture Step 1 -> Schedule call immediately + send clock time-slot picker
+  // Full Name -> Call Scheduled + Clock Time-Slot Picker
   if (currentLead.stage === "awaiting_name" && incomingText.length >= 2) {
-    await upsertLead({
-      phone,
-      name: incomingText,
-      stage: "booked",
-      lastInboundAt: nowIso,
-    });
-
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "list",
-          header: "Call Scheduled âœ“",
+          header: "Call Scheduled ✓",
           body: `Thank you, ${incomingText}! Your call is scheduled. Our CareerGyan counsellor will reach out to you shortly.\n\nIf you'd like to suggest a preferred time, tap *Choose Time* below:`,
-          footer: "Optional Â· Pick a time slot",
-          listButtonText: "ðŸ•’ Choose Time",
+          footer: "Optional · Pick a time slot",
+          listButtonText: "🕒 Choose Time",
           sections: [
             {
               title: "Morning Slots",
               rows: [
-                { id: "CG_TIME_10_11", title: "ðŸ•™ 10:00 AM - 11:00 AM", description: "Morning callback window" },
-                { id: "CG_TIME_11_12", title: "ðŸ•š 11:00 AM - 12:00 PM", description: "Late morning callback" },
-                { id: "CG_TIME_12_01", title: "ðŸ•› 12:00 PM - 01:00 PM", description: "Midday callback window" },
+                { id: "CG_TIME_10_11", title: "🕙 10:00 AM - 11:00 AM" },
+                { id: "CG_TIME_11_12", title: "🕚 11:00 AM - 12:00 PM" },
+                { id: "CG_TIME_12_01", title: "🕛 12:00 PM - 01:00 PM" },
               ],
             },
             {
               title: "Afternoon Slots",
               rows: [
-                { id: "CG_TIME_02_03", title: "ðŸ•‘ 02:00 PM - 03:00 PM", description: "Early afternoon callback" },
-                { id: "CG_TIME_03_04", title: "ðŸ•’ 03:00 PM - 04:00 PM", description: "Mid-afternoon callback" },
-                { id: "CG_TIME_04_05", title: "ðŸ•“ 04:00 PM - 05:00 PM", description: "Late afternoon callback" },
+                { id: "CG_TIME_02_03", title: "🕑 02:00 PM - 03:00 PM" },
+                { id: "CG_TIME_03_04", title: "🕒 03:00 PM - 04:00 PM" },
+                { id: "CG_TIME_04_05", title: "🕓 04:00 PM - 05:00 PM" },
               ],
             },
             {
               title: "Evening / Flexible",
               rows: [
-                { id: "CG_TIME_05_06", title: "ðŸ•” 05:00 PM - 06:00 PM", description: "Evening callback window" },
-                { id: "CG_TIME_06_07", title: "ðŸ•• 06:00 PM - 07:00 PM", description: "Late evening callback" },
-                { id: "CG_TIME_ANY", title: "â° Anytime Works", description: "Call me whenever available" },
+                { id: "CG_TIME_05_06", title: "🕔 05:00 PM - 06:00 PM" },
+                { id: "CG_TIME_06_07", title: "🕕 06:00 PM - 07:00 PM" },
+                { id: "CG_TIME_ANY", title: "⏰ Anytime Works" },
               ],
             },
           ],
         },
         shouldSimulate
-      )
-    );
-
+      ),
+      inboundLogPromise,
+      upsertLead({ phone, name: incomingText, stage: "booked", lastInboundAt: nowIso }).catch(() => {}),
+    ]);
+    replies.push(reply);
     return { handled: true, reason: "Call scheduled and time-slot picker sent", phone, replies };
   }
 
-  // Preferred Time Slot Selection (from the clock list picker)
+  // Preferred Time Slot Selection
   if (query.startsWith("CG_TIME_")) {
     const timeSlotMap: Record<string, string> = {
       CG_TIME_10_11: "10:00 AM - 11:00 AM",
@@ -767,66 +1365,38 @@ export async function processCareerGyanMessage(input: {
     };
     const chosenTime = timeSlotMap[query] || incomingText || "Anytime (Flexible)";
 
-    await mutateDb((draft) => {
-      const target = draft.leads.find((l) => l.phone === phone);
-      if (target) {
-        target.stage = "booked";
-        target.scheduledFollowUpAt = chosenTime;
-        target.details = target.details
-          ? `${target.details} | Preferred Call Time: ${chosenTime}`
-          : `Preferred Call Time: ${chosenTime}`;
-        target.lastInboundAt = nowIso;
-        target.updatedAt = nowIso;
-      }
-    });
-
-    replies.push(
-      await dispatchReply(
+    const [reply] = await Promise.all([
+      dispatchReply(
         phone,
         {
           kind: "buttons",
-          header: "Time Confirmed âœ“",
-          body: `Thank you, ${currentLead.name}! We have noted your preferred call time:\n\nâ€¢ Preferred Time: ðŸ•’ ${chosenTime}\nâ€¢ Track: ${currentLead.subInterest || currentLead.interest}\nâ€¢ Helpline: ${urls.counsellorPhone}\nâ€¢ Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will connect with you then.`,
+          header: "Time Confirmed ✓",
+          body: `Thank you, ${currentLead.name}! We have noted your preferred call time:\n\n• Preferred Time: 🕒 ${chosenTime}\n• Track: ${currentLead.subInterest || currentLead.interest}\n• Helpline: ${urls.counsellorPhone}\n• Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will connect with you then.`,
           footer: "Need anything else?",
           buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
         },
         shouldSimulate
-      )
-    );
-
+      ),
+      inboundLogPromise,
+      mutateDb((draft) => {
+        const target = draft.leads.find((l) => l.phone === phone);
+        if (target) {
+          target.stage = "booked";
+          target.scheduledFollowUpAt = chosenTime;
+          target.details = appendDetail(target.details, `Preferred Call Time: ${chosenTime}`);
+          target.lastInboundAt = nowIso;
+          target.updatedAt = nowIso;
+        }
+      }).catch(() => {}),
+    ]);
+    replies.push(reply);
     return { handled: true, reason: `Preferred call time saved (${chosenTime})`, phone, replies };
   }
 
-  // Lead Capture Step 2 -> Complete (backwards-compatible for existing awaiting_details leads)
-  if (currentLead.stage === "awaiting_details" && incomingText.length >= 2) {
-    const { lead: updatedLead } = await upsertLead({
-      phone,
-      details: incomingText,
-      stage: "booked",
-      lastInboundAt: nowIso,
-    });
-
-    replies.push(
-      await dispatchReply(
-        phone,
-        {
-          kind: "buttons",
-          header: "Booking Confirmed",
-          body: `Thank you, ${updatedLead.name}! Your CareerGyan enquiry is registered.\n\nâ€¢ Track: ${updatedLead.subInterest || updatedLead.interest}\nâ€¢ Profile: ${incomingText}\nâ€¢ Counsellor Helpline: ${urls.counsellorPhone}\nâ€¢ Study in Europe Workshop: ${db.settings.flow2PaymentLink}\n\nOur counsellor will reach out shortly on WhatsApp or call.`,
-          footer: "Need anything else?",
-          buttons: [{ id: "CG_MAIN_MENU", title: "Main Menu" }],
-        },
-        shouldSimulate
-      )
-    );
-
-    return { handled: true, reason: "Lead capture completed", phone, replies };
-  }
-
-  // Unrecognized non-greeting message: logged in inbox without spamming,
-  // and if this is a brand-new enquiry outside menu keywords, still trigger immediate 2-flow sequence
+  // First-time unrecognized enquiry
+  await Promise.all([inboundLogPromise, leadEnsurePromise]);
   if (isNew) {
-    await executeImmediateTwoFlows(currentLead.id);
+    await executeImmediateTwoFlows(currentLead.id).catch(() => {});
     return {
       handled: true,
       reason: "New WhatsApp enquiry logged and immediate 2-flow sequence triggered",

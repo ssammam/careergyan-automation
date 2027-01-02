@@ -36,7 +36,9 @@ export type LeadStage =
   | "booked"
   | "not_interested"
   | "awaiting_name"
-  | "awaiting_details";
+  | "awaiting_details"
+  | "awaiting_cibil"
+  | "awaiting_country";
 
 export type LeadSource =
   | "whatsapp_inbound"
